@@ -2178,6 +2178,157 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
     return n - 1;
 }
 
+static __global__ void cvec_project_f32(
+        const float * __restrict__ cur,
+        const float * __restrict__ v,
+        float * __restrict__ dst,
+        const int64_t ncols,
+        const float scale) {
+    const int row = blockIdx.x;
+    const float * __restrict__ x = cur + (int64_t) row * ncols;
+    float * __restrict__ y = dst + (int64_t) row * ncols;
+
+    float sum = 0.0f;
+    if ((ncols & 3) == 0 && (((uintptr_t) x | (uintptr_t) v | (uintptr_t) y) & 15) == 0) {
+        const int64_t n4 = ncols >> 2;
+        const float4 * __restrict__ x4 = (const float4 *) x;
+        const float4 * __restrict__ v4 = (const float4 *) v;
+        for (int64_t j = threadIdx.x; j < n4; j += blockDim.x) {
+            const float4 a = x4[j];
+            const float4 b = v4[j];
+            sum = fmaf(a.x, b.x, sum);
+            sum = fmaf(a.y, b.y, sum);
+            sum = fmaf(a.z, b.z, sum);
+            sum = fmaf(a.w, b.w, sum);
+        }
+    } else {
+        for (int64_t j = threadIdx.x; j < ncols; j += blockDim.x) {
+            sum = fmaf(x[j], v[j], sum);
+        }
+    }
+
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    }
+    __shared__ float smem[8];
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (lane == 0) {
+        smem[wid] = sum;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float val = lane < (blockDim.x >> 5) ? smem[lane] : 0.0f;
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            val += __shfl_xor_sync(0xffffffffu, val, offset);
+        }
+        if (lane == 0) {
+            smem[0] = -scale * val;
+        }
+    }
+    __syncthreads();
+    const float alpha = smem[0];
+
+    if ((ncols & 3) == 0 && (((uintptr_t) x | (uintptr_t) v | (uintptr_t) y) & 15) == 0) {
+        const int64_t n4 = ncols >> 2;
+        const float4 * __restrict__ x4 = (const float4 *) x;
+        const float4 * __restrict__ v4 = (const float4 *) v;
+        float4 * __restrict__ y4 = (float4 *) y;
+        for (int64_t j = threadIdx.x; j < n4; j += blockDim.x) {
+            const float4 a = x4[j];
+            const float4 b = v4[j];
+            float4 out;
+            out.x = fmaf(alpha, b.x, a.x);
+            out.y = fmaf(alpha, b.y, a.y);
+            out.z = fmaf(alpha, b.z, a.z);
+            out.w = fmaf(alpha, b.w, a.w);
+            y4[j] = out;
+        }
+    } else {
+        for (int64_t j = threadIdx.x; j < ncols; j += blockDim.x) {
+            y[j] = fmaf(alpha, v[j], x[j]);
+        }
+    }
+}
+
+struct ggml_cuda_cvec_project_match {
+    const ggml_tensor * cur   = nullptr;
+    const ggml_tensor * v     = nullptr;
+    ggml_tensor *       dst   = nullptr;
+    float               scale = 0.0f;
+};
+
+static bool ggml_cuda_match_cvec_project(const ggml_cgraph * cgraph, int i, ggml_cuda_cvec_project_match & m) {
+    if (i + 4 >= cgraph->n_nodes) {
+        return false;
+    }
+    static constexpr ggml_op ops[5] = { GGML_OP_REPEAT, GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_MUL, GGML_OP_SUB };
+    const int outputs[1] = { i + 4 };
+    if (!ggml_can_fuse_subgraph(cgraph, i, 5, ops, outputs, 1)) {
+        return false;
+    }
+    const ggml_tensor * rep = cgraph->nodes[i + 0];
+    const ggml_tensor * mm  = cgraph->nodes[i + 1];
+    const ggml_tensor * sc  = cgraph->nodes[i + 2];
+    const ggml_tensor * mul = cgraph->nodes[i + 3];
+    ggml_tensor *       sub = cgraph->nodes[i + 4];
+
+    const ggml_tensor * v   = rep->src[0];
+    const ggml_tensor * cur = mm->src[1];
+    if (!v || !cur) {
+        return false;
+    }
+    if (mm->src[0] != v || !ggml_are_same_shape(rep, cur)) {
+        return false;
+    }
+    if (sc->src[0] != mm) {
+        return false;
+    }
+    if (!((mul->src[0] == rep && mul->src[1] == sc) || (mul->src[0] == sc && mul->src[1] == rep))) {
+        return false;
+    }
+    if (sub->src[0] != cur || sub->src[1] != mul) {
+        return false;
+    }
+    if (v->type != GGML_TYPE_F32 || cur->type != GGML_TYPE_F32 || sub->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(v) || !ggml_is_contiguous(cur) || !ggml_is_contiguous(sub)) {
+        return false;
+    }
+    if (v->ne[0] != cur->ne[0] || v->ne[1] != 1 || v->ne[2] != 1 || v->ne[3] != 1 || !ggml_are_same_shape(cur, sub)) {
+        return false;
+    }
+    float scale = 0.0f;
+    float bias  = 0.0f;
+    memcpy(&scale, (const float *) sc->op_params + 0, sizeof(float));
+    memcpy(&bias,  (const float *) sc->op_params + 1, sizeof(float));
+    if (bias != 0.0f) {
+        return false;
+    }
+    m.cur   = cur;
+    m.v     = v;
+    m.dst   = sub;
+    m.scale = scale;
+    return true;
+}
+
+static int ggml_cuda_try_fuse_cvec_project(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_cuda_cvec_project_match m;
+    if (!ggml_cuda_match_cvec_project(cgraph, i, m)) {
+        return 0;
+    }
+    const bool in_place = m.cur->data == m.dst->data;
+    if ((!in_place && ggml_cuda_tensors_overlap(m.cur, m.dst)) || ggml_cuda_tensors_overlap(m.v, m.dst)) {
+        return 0;
+    }
+    const int64_t nrows = ggml_nrows(m.cur);
+    const int64_t ncols = m.cur->ne[0];
+    cvec_project_f32<<<(unsigned int) nrows, 256, 0, cuda_ctx->stream()>>>(
+        (const float *) m.cur->data, (const float *) m.v->data, (float *) m.dst->data, ncols, m.scale);
+    return 4;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2185,6 +2336,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    if (node->op == GGML_OP_REPEAT) {
+        if (int n = ggml_cuda_try_fuse_cvec_project(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
 
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
@@ -2833,6 +2990,15 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 i += 2;
                 continue;
             }
+        }
+
+        // Keep the inputs of the fused cvec projection alive until its output so that they cannot alias it.
+        ggml_cuda_cvec_project_match cvec_proj;
+        if (cgraph->nodes[i]->op == GGML_OP_REPEAT && ggml_cuda_match_cvec_project(cgraph, i, cvec_proj)) {
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(cvec_proj.cur), cvec_proj.dst);
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(cvec_proj.v),   cvec_proj.dst);
+            i += 4;
+            continue;
         }
 
         // Keep the inputs of the fused depth mix alive until its output so that they cannot alias it.
