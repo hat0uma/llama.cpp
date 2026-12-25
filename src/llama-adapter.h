@@ -19,6 +19,11 @@ struct llama_adapter_cvec {
 
     ggml_tensor * apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const;
 
+    // mode: 0 = add (h += v_il), 1 = project (h -= s * (h . v) * v, v unit-normalized at load).
+    // single_layer >= 0: use that layer's direction for every layer in the range.
+    void set_mode(int mode, int single_layer);
+    int  get_mode() const { return mode; }
+
     bool apply(
             const llama_model & model,
             const float * data,
@@ -32,6 +37,11 @@ private:
 
     int32_t layer_start = -1;
     int32_t layer_end   = -1;
+
+    int mode = 0;          // 0 add, 1 project
+    int single_layer = -1; // -1 per-layer
+
+    std::vector<float> scales; // per layer: |stored vector| (== user scale for unit vectors); project mode only
 
     std::vector<ggml_context_ptr> ctxs;
     std::vector<ggml_backend_buffer_ptr> bufs;

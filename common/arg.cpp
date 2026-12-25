@@ -3105,11 +3105,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "note: use comma-separated values (format: FNAME:SCALE,...)",
         [](common_params & params, const std::string & value) {
             for (const auto & item : parse_csv_row(value)) {
-                auto parts = string_split<std::string>(item, ':');
-                if (parts.size() != 2) {
+                auto pos = item.rfind(':');
+                if (pos == std::string::npos || pos == 0 || pos + 1 >= item.size()) {
                     throw std::invalid_argument("control-vector-scaled format: FNAME:SCALE");
                 }
-                params.control_vectors.push_back({ std::stof(parts[1]), parts[0] });
+                params.control_vectors.push_back({ std::stof(item.substr(pos + 1)), item.substr(0, pos) });
             }
         }
     ));
@@ -3119,6 +3119,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & start, const std::string & end) {
             params.control_vector_layer_start = std::stoi(start);
             params.control_vector_layer_end = std::stoi(end);
+        }
+    ));
+    add_opt(common_arg(
+        {"--cvec-mode"}, "{add,project}",
+        "how the control vector is applied: add (h += v, default) or project (h -= s*(h.v)*v, v unit-normalized)",
+        [](common_params & params, const std::string & value) {
+            if (value == "add") { params.cvec_mode = 0; }
+            else if (value == "project") { params.cvec_mode = 1; }
+            else { throw std::invalid_argument("invalid --cvec-mode: " + value); }
+        }
+    ));
+    add_opt(common_arg(
+        {"--cvec-dir"}, "{per-layer,single:<L>}",
+        "direction choice: per-layer (v_l from the file, default) or single:<L> (layer L's direction for the whole range)",
+        [](common_params & params, const std::string & value) {
+            if (value == "per-layer") { params.cvec_single_layer = -1; }
+            else if (value.rfind("single:", 0) == 0) { params.cvec_single_layer = std::stoi(value.substr(7)); }
+            else { throw std::invalid_argument("invalid --cvec-dir: " + value); }
         }
     ));
     add_opt(common_arg(

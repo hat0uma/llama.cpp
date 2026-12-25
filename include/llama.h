@@ -788,6 +788,14 @@ extern "C" {
                          int32_t   il_start,
                          int32_t   il_end);
 
+    // Control-vector application mode. Must be called BEFORE llama_set_adapter_cvec.
+    //   mode: 0 = add (default), 1 = project (h -= s * (h . v) * v, v unit-normalized at load)
+    //   single_layer: -1 = per-layer directions, else use that layer's direction for the whole range
+    LLAMA_API void llama_set_adapter_cvec_mode(
+            struct llama_context * ctx,
+                         int32_t   mode,
+                         int32_t   single_layer);
+
     //
     // Memory
     //

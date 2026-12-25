@@ -7,6 +7,8 @@
 #include <map>
 #include <cassert>
 #include <cerrno>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
@@ -21,13 +23,49 @@ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
     return tensors[il];
 }
 
+void llama_adapter_cvec::set_mode(int mode_, int single_layer_) {
+    mode = mode_;
+    single_layer = single_layer_;
+}
+
 ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const {
-    ggml_tensor * layer_dir = tensor_for(il);
-    if (layer_dir != nullptr) {
-        cur = ggml_add(ctx, cur, layer_dir);
+    if (mode == 0) {
+        ggml_tensor * layer_dir = tensor_for(il);
+        if (layer_dir != nullptr) {
+            cur = ggml_add(ctx, cur, layer_dir);
+        }
+        return cur;
     }
 
-    return cur;
+    // projection ablation: h <- h - s * (h . v) * v
+    if (tensor_for(il) == nullptr) {
+        return cur; // outside the layer range (or no vector loaded)
+    }
+    const int src = single_layer >= 0 ? single_layer : il;
+    if (src <= 0 || (size_t) src >= tensors.size() || tensors[src] == nullptr) {
+        return cur;
+    }
+    const float s = (size_t) src < scales.size() ? scales[src] : 0.0f;
+    if (s == 0.0f) {
+        return cur;
+    }
+    ggml_tensor * v = tensors[src];                                      // [n_embd], unit norm
+    // cur may be [n_embd, n_tokens] or [n_embd, hc, n_tokens]; mul_mat broadcasts over dims 2/3
+    ggml_tensor * dot  = ggml_mul_mat(ctx, v, cur);                      // [1, ...] = h . v
+    dot = ggml_scale(ctx, dot, s);                                       // s * (h . v)
+    static const bool outer = getenv("LLAMA_CVEC_PROJ_IMPL") && strcmp(getenv("LLAMA_CVEC_PROJ_IMPL"), "outer") == 0;
+    ggml_tensor * proj;
+    if (outer) {
+        // rank-1 outer product without materializing repeat(v): mul_mat(a=[1,n_embd], b=[1,n_cols]) -> [n_embd, n_cols]
+        const int64_t n_cols = ggml_nelements(dot);
+        ggml_tensor * a = ggml_reshape_2d(ctx, v, 1, v->ne[0]);
+        ggml_tensor * b = ggml_reshape_2d(ctx, ggml_cont(ctx, dot), 1, n_cols);
+        proj = ggml_mul_mat(ctx, a, b);                                  // [n_embd, n_cols]
+        proj = ggml_reshape_4d(ctx, proj, cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
+    } else {
+        proj = ggml_mul(ctx, ggml_repeat(ctx, v, cur), dot);             // [n_embd, ...] = s (h.v) v
+    }
+    return ggml_sub(ctx, cur, proj);
 }
 
 bool llama_adapter_cvec::init(const llama_model & model) {
@@ -123,13 +161,31 @@ bool llama_adapter_cvec::apply(
     layer_start = il_start;
     layer_end   = il_end;
 
+    scales.assign(hparams.n_layer(), 0.0f);
+    std::vector<float> unit(n_embd);
+
     for (size_t il = 1; il < hparams.n_layer(); il++) {
         assert(tensors[il] != nullptr);
 
         const size_t off = n_embd * (il - 1); // buffer doesn't have data for layer 0, since it's never present
         if (off + n_embd <= len) {
-            ggml_backend_tensor_set(tensors[il], data + off, 0, n_embd * ggml_element_size(tensors[il]));
+            if (mode == 1) {
+                // project mode: store the unit direction, remember its norm as the per-layer scale
+                double nrm = 0.0;
+                for (int32_t j = 0; j < n_embd; j++) { nrm += (double) data[off + j] * data[off + j]; }
+                nrm = sqrt(nrm);
+                scales[il] = (float) nrm;
+                for (int32_t j = 0; j < n_embd; j++) { unit[j] = nrm > 0.0 ? (float) (data[off + j] / nrm) : 0.0f; }
+                ggml_backend_tensor_set(tensors[il], unit.data(), 0, n_embd * ggml_element_size(tensors[il]));
+            } else {
+                ggml_backend_tensor_set(tensors[il], data + off, 0, n_embd * ggml_element_size(tensors[il]));
+            }
         }
+    }
+
+    if (mode == 1) {
+        LLAMA_LOG_INFO("%s: control vector mode = project, dir = %s, layers %d..%d\n", __func__,
+                single_layer >= 0 ? "single" : "per-layer", layer_start, layer_end);
     }
 
     return true;
