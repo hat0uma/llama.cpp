@@ -8,6 +8,7 @@
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
 #include "mm.cuh"
+#include "mm-blackwell-lt.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
@@ -302,6 +303,11 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const bool    use_mmvq  = is_id ? ncols <= get_mmvq_mmid_max_batch(x_up->type, cc) : ggml_cuda_should_use_mmvq(x_up->type, cc, ncols);
     // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat; for MUL_MAT_ID the fused MMQ keeps the expert gate and up
     if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, up, cc)) {
+        return false;
+    }
+    // do not fuse MMQ when Blackwell MXFP8 cuBLASLt prefill handles both up and gate
+    if (!is_id && ggml_cuda_should_use_blackwell_lt(x_up, y, up, cc) &&
+            ggml_cuda_should_use_blackwell_lt(gate->src[0], y, gate, cc)) {
         return false;
     }
     if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0)) {
@@ -2570,6 +2576,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
 
                 ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+
+            if (op == GGML_OP_MUL_MAT && ggml_cuda_mul_mat_blackwell_lt_swiglu(*cuda_ctx, up, gate, glu)) {
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
