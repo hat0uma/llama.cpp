@@ -1285,6 +1285,62 @@ void server_models::load(const std::string & name) {
     load(name, load_options{});
 }
 
+static void run_before_load_hook(const std::string & model_name) {
+    const std::string cmd = common_get_env("LLAMA_ROUTER_BEFORE_LOAD_CMD");
+    if (cmd.empty()) {
+        return;
+    }
+    int timeout_s = 120;
+    const std::string timeout_str = common_get_env("LLAMA_ROUTER_BEFORE_LOAD_TIMEOUT_S");
+    if (!timeout_str.empty()) {
+        try {
+            timeout_s = std::max(1, std::stoi(timeout_str));
+        } catch (...) {}
+    }
+    SRV_INF("running before-load hook for model name=%s (timeout=%ds)\n", model_name.c_str(), timeout_s);
+#ifdef _WIN32
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    ZeroMemory(&pi, sizeof(pi));
+    std::string cmd_buf = cmd;
+    if (!CreateProcessA(
+            nullptr,
+            cmd_buf.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            CREATE_NO_WINDOW,
+            nullptr,
+            nullptr,
+            &si,
+            &pi)) {
+        throw std::runtime_error("before-load hook failed to launch (err=" + std::to_string(GetLastError()) + ")");
+    }
+    DWORD wait_rc = WaitForSingleObject(pi.hProcess, (DWORD) timeout_s * 1000);
+    if (wait_rc == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        throw std::runtime_error("before-load hook timed out after " + std::to_string(timeout_s) + "s");
+    }
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    if (exit_code != 0) {
+        throw std::runtime_error("before-load hook failed with exit code " + std::to_string(exit_code));
+    }
+#else
+    int rc = std::system(cmd.c_str());
+    if (rc != 0) {
+        throw std::runtime_error("before-load hook failed with exit code " + std::to_string(rc));
+    }
+#endif
+    SRV_INF("before-load hook completed for model name=%s\n", model_name.c_str());
+}
+
 void server_models::load(const std::string & name, const load_options & opts) {
     // the fake load time of a model; a download worker loads none
     if (debug_fake_timing && opts.role == SERVER_ROLE_INSTANCE) {
@@ -1298,6 +1354,10 @@ void server_models::load(const std::string & name, const load_options & opts) {
         }
         if (opts.role == SERVER_ROLE_INSTANCE) {
             sched->make_room(name);
+            auto meta_now = get_meta(name);
+            if (!meta_now.has_value() || meta_now->status == SERVER_MODEL_STATUS_UNLOADED) {
+                run_before_load_hook(name);
+            }
         }
     }
 
@@ -2299,6 +2359,10 @@ void server_models::handle_child_state(const std::string & name, server_role_typ
         case SERVER_STATE_SLEEPING:
             {
                 update_status(name, { SERVER_MODEL_STATUS_SLEEPING });
+                if (common_get_env("LLAMA_ROUTER_UNLOAD_ON_SLEEP") == "1") {
+                    SRV_INF("model name=%s entered sleep; unloading child instance\n", name.c_str());
+                    unload(name);
+                }
             } break;
         default:
             // should never happen, but just in case

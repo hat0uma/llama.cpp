@@ -63,15 +63,20 @@ std::vector<std::string> common_preset::to_args(const std::string & bin_path) co
                 }
             }
         }
-        if (opt.value_hint != nullptr) {
+        if (opt.value_hint != nullptr && opt.value_hint_2 != nullptr) {
+            std::istringstream iss(value);
+            std::string val1, val2;
+            if (!(iss >> val1 >> val2) || (iss >> std::ws && !iss.eof())) {
+                throw std::runtime_error(string_format(
+                    "common_preset::to_args(): option '%s' expects two values, got '%s'",
+                    opt.args.back(), value.c_str()
+                ));
+            }
+            args.push_back(val1);
+            args.push_back(val2);
+        } else if (opt.value_hint != nullptr) {
             // single value
             args.push_back(value);
-        }
-        if (opt.value_hint != nullptr && opt.value_hint_2 != nullptr) {
-            throw std::runtime_error(string_format(
-                "common_preset::to_args(): option '%s' has two values, which is not supported yet",
-                opt.args.back()
-            ));
         }
     }
 
