@@ -2927,26 +2927,49 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
         return;
     }
 
-    // Apply frequency and presence penalties to the cur_p
-    for (size_t i = 0; i < cur_p->size; ++i) {
-        const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
-        if (token_iter == ctx->token_count.end()) {
-            continue;
-        }
+    if (ctx->token_count.empty()) {
+        return;
+    }
 
-        const int count = token_iter->second;
-
+    auto apply_one = [&](llama_token_data & td, int count) {
         assert(count > 0 && count <= ctx->penalty_last_n);
 
         // The academic publication that described this technique actually just only divided, but that would cause tokens with negative logits to become more likely, which is obviously wrong.
         // This is common fix for this problem, which is to multiply by the penalty instead of dividing.
-        if (cur_p->data[i].logit <= 0) {
-            cur_p->data[i].logit *= ctx->penalty_repeat;
+        if (td.logit <= 0) {
+            td.logit *= ctx->penalty_repeat;
         } else {
-            cur_p->data[i].logit /= ctx->penalty_repeat;
+            td.logit /= ctx->penalty_repeat;
         }
 
-        cur_p->data[i].logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+        td.logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+    };
+
+    // Fast O(|token_count|) path when cur_p is still direct-indexed by token id (e.g. before top-k/sort)
+    bool all_direct = cur_p->size > 0 && cur_p->data[0].id == 0 && cur_p->data[cur_p->size - 1].id == (llama_token)(cur_p->size - 1);
+    if (all_direct) {
+        for (const auto & kv : ctx->token_count) {
+            const llama_token tid = kv.first;
+            if (tid < 0 || (size_t) tid >= cur_p->size || cur_p->data[tid].id != tid) {
+                all_direct = false;
+                break;
+            }
+        }
+    }
+
+    if (all_direct) {
+        for (const auto & kv : ctx->token_count) {
+            apply_one(cur_p->data[kv.first], kv.second);
+        }
+    } else {
+        // Apply frequency and presence penalties to the cur_p
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
+            if (token_iter == ctx->token_count.end()) {
+                continue;
+            }
+            apply_one(cur_p->data[i], token_iter->second);
+        }
     }
 
     cur_p->sorted = false;
@@ -3532,6 +3555,10 @@ static void llama_sampler_dry_apply(struct llama_sampler * smpl, llama_token_dat
         }
     }
 
+    if (ctx->dry_max_token_repeat.empty()) {
+        return;
+    }
+
     // Step 4: Apply logit penalties based on the maximum repeat length for relevant tokens.
 
     // Prevent floating point overflow in `pow(penalty_base, exponent)` by clamping to `max_exponent`.
@@ -3542,28 +3569,49 @@ static void llama_sampler_dry_apply(struct llama_sampler * smpl, llama_token_dat
         max_exponent = FLOAT_MAX_LOG / std::log(ctx->dry_base);
     }
 
-    for (size_t i = 0; i < cur_p->size; ++i) {
-        const auto& af_kvp = ctx->dry_max_token_repeat.find(cur_p->data[i].id);
-        if (af_kvp != ctx->dry_max_token_repeat.end()) {
-            // Check all sequence breakers starting with this token
-            auto range = ctx->dry_processed_breakers.equal_range(cur_p->data[i].id);
-            bool is_single_token_breaker = false;
+    auto apply_dry = [&](llama_token_data & td, int max_repeat) {
+        // Check all sequence breakers starting with this token
+        auto range = ctx->dry_processed_breakers.equal_range(td.id);
+        bool is_single_token_breaker = false;
 
-            for (auto it = range.first; it != range.second; ++it) {
-                if (it->second.empty()) {
-                    is_single_token_breaker = true;
-                    break;
-                }
+        for (auto it = range.first; it != range.second; ++it) {
+            if (it->second.empty()) {
+                is_single_token_breaker = true;
+                break;
             }
+        }
 
-            // Apply penalty only if it's not a single-token sequence breaker
-            if (!is_single_token_breaker) {
-                int repeat_exp = af_kvp->second - ctx->dry_allowed_length;
-                if (max_exponent > 0 && repeat_exp > max_exponent) {
-                    repeat_exp = max_exponent;
-                }
-                float penalty = ctx->dry_multiplier * std::pow(ctx->dry_base, repeat_exp);
-                cur_p->data[i].logit -= penalty;
+        // Apply penalty only if it's not a single-token sequence breaker
+        if (!is_single_token_breaker) {
+            int repeat_exp = max_repeat - ctx->dry_allowed_length;
+            if (max_exponent > 0 && repeat_exp > max_exponent) {
+                repeat_exp = max_exponent;
+            }
+            float penalty = ctx->dry_multiplier * std::pow(ctx->dry_base, repeat_exp);
+            td.logit -= penalty;
+        }
+    };
+
+    bool all_direct = cur_p->size > 0 && cur_p->data[0].id == 0 && cur_p->data[cur_p->size - 1].id == (llama_token)(cur_p->size - 1);
+    if (all_direct) {
+        for (const auto & kv : ctx->dry_max_token_repeat) {
+            const llama_token tid = kv.first;
+            if (tid < 0 || (size_t) tid >= cur_p->size || cur_p->data[tid].id != tid) {
+                all_direct = false;
+                break;
+            }
+        }
+    }
+
+    if (all_direct) {
+        for (const auto & kv : ctx->dry_max_token_repeat) {
+            apply_dry(cur_p->data[kv.first], kv.second);
+        }
+    } else {
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            const auto& af_kvp = ctx->dry_max_token_repeat.find(cur_p->data[i].id);
+            if (af_kvp != ctx->dry_max_token_repeat.end()) {
+                apply_dry(cur_p->data[i], af_kvp->second);
             }
         }
     }
