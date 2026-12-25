@@ -93,16 +93,15 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
 
-            // QK-norm. attn_q_norm weight was synthesized at conversion to broadcast
-            // qk_scale_factor across head_dim; attn_k_norm is identity (ones).
+            // QK-norm + RoPE kept consecutive per tensor so CUDA fuses RMS_NORM + MUL + ROPE (+ SET_ROWS).
+            // attn_q_norm weight was synthesized at conversion to broadcast qk_scale_factor; attn_k_norm is ones.
             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
-            Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);
             cb(Qcur, "Qcur_normed", il);
-            cb(Kcur, "Kcur_normed", il);
-
             Qcur = build_rope(Qcur, inp_pos, il);
             cb(Qcur, "Qcur_rope", il);
 
+            Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);
+            cb(Kcur, "Kcur_normed", il);
             Kcur = build_rope(Kcur, inp_pos, il);
             cb(Kcur, "Kcur_rope", il);
 
@@ -169,15 +168,14 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    // lm_head, followed by output multiplier
+    // lm_head, followed by output multiplier + final logit tanh softcap (fused into single softcap kernel).
     cur = build_lora_mm(model.output, cur);
-    cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
-
-    // Final logit tanh softcap (from gemma3.cpp).
     if (hparams.f_final_logit_softcapping) {
-        cur = ggml_scale(ctx0, cur, 1.0f / hparams.f_final_logit_softcapping);
+        cur = ggml_scale(ctx0, cur, hparams.f_logit_scale / hparams.f_final_logit_softcapping);
         cur = ggml_tanh(ctx0, cur);
         cur = ggml_scale(ctx0, cur, hparams.f_final_logit_softcapping);
+    } else if (hparams.f_logit_scale != 1.0f) {
+        cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
     }
 
     cb(cur, "result_output", -1);
