@@ -74,6 +74,17 @@ common_chat_params muse_dialect::init(
     // Constrained grammar whenever tools are offered or a response format is requested.
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
+    // Glimmer 1.5 does not use enable_thinking in its Jinja template. For fast
+    // plain chat, prefill the final recipient in both the prompt and PEG prefix.
+    // Keep the native choice of recipient for tool calls and continued turns.
+    if (inputs.add_generation_prompt && !inputs.enable_thinking && !inputs.has_continuation() &&
+            !has_tools && !has_response_format && inputs.grammar.empty() && extract_reasoning &&
+            inputs.extra_context.value("reasoning_effort", "low") == "low") {
+        const std::string recipient = " to=user<|message|>";
+        data.prompt.append(recipient);
+        data.generation_prompt += recipient;
+    }
+
     data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto start_token = p.token("<|start|>");
         auto message     = p.token("<|message|>");
