@@ -2080,15 +2080,15 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         const int64_t n_stream = dst->ne[3]; // num streams in the current ubatch
 
         GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
-
-        if (rows) {
-            GGML_ASSERT(attn_mask.rows->ne[0] == n_kv && attn_mask.rows->ne[1] == n_stream);
-        }
-
         GGML_ASSERT(n_tokens%n_stream == 0);
 
         // n_tps == n_tokens_per_stream
         const int64_t n_tps = n_tokens/n_stream;
+
+        if (rows) {
+            const int64_t n_kv_expected = dst->type == GGML_TYPE_I32 ? (n_kv - 2*n_tps) : n_kv;
+            GGML_ASSERT(n_kv_expected > 0 && attn_mask.rows->ne[0] == n_kv_expected && attn_mask.rows->ne[1] == n_stream);
+        }
 
         // see llama_non_causal_type
         // only the SWA cache (or the SWA layers of a single cache) become non-causal
@@ -2115,7 +2115,59 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.block_uniform    =*/ attn_mask.block_uniform,
         };
 
-        if (dst->type == GGML_TYPE_F16) {
+        if (dst->type == GGML_TYPE_I32) {
+            // Compact I32 causal mask: [pos_k (n_kv_eff), pos_q (n_tps), kv_max_q (n_tps)]
+            GGML_ASSERT(n_stream == 1 && causal_attn && swa_type == LLAMA_SWA_TYPE_NONE && !hparams.use_alibi && !ubatch->is_pos_2d());
+            const int64_t n_kv_eff = dst->ne[0] - 2*n_tps;
+            GGML_ASSERT(n_kv_eff > 0 && (!rows || attn_mask.rows->ne[0] == n_kv_eff));
+
+            int32_t * pos_k    = (int32_t *) dst->data;
+            int32_t * pos_q    = pos_k + n_kv_eff;
+            int32_t * kv_max_q = pos_q + n_tps;
+
+            const llama_seq_id seq_id = ubatch->seq_id[0][0];
+            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+
+            llama_pos p_q_min = INT32_MAX;
+            llama_pos p_q_max = INT32_MIN;
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                const uint32_t iq = attn_mask.block_uniform ? 0 : i;
+                const llama_pos p1 = ubatch->pos[iq];
+                pos_q[i] = p1;
+                if (p1 < p_q_min) p_q_min = p1;
+                if (p1 > p_q_max) p_q_max = p1;
+            }
+
+            int32_t base_max_k = -1;
+            std::vector<std::pair<int32_t, llama_pos>> mid_cells;
+            mid_cells.reserve(n_tokens + 16);
+
+            for (int64_t c = 0; c < n_kv_eff; ++c) {
+                const int32_t j = rows ? rows[c] : (int32_t) c;
+                if (j < 0 || cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
+                    pos_k[c] = -1;
+                    continue;
+                }
+                const llama_pos p0 = cells.pos_get(j);
+                pos_k[c] = p0;
+                if (p0 <= p_q_min) {
+                    base_max_k = (int32_t) c;
+                } else if (p0 <= p_q_max) {
+                    mid_cells.emplace_back((int32_t) c, p0);
+                }
+            }
+
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                const llama_pos p1 = pos_q[i];
+                int32_t mk = base_max_k;
+                for (const auto & kv : mid_cells) {
+                    if (kv.second <= p1 && kv.first > mk) {
+                        mk = kv.first;
+                    }
+                }
+                kv_max_q[i] = mk + 1;
+            }
+        } else if (dst->type == GGML_TYPE_F16) {
             set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
         } else {
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
@@ -3360,6 +3412,33 @@ ggml_type llama_kv_cache_context::type_k() const {
 
 ggml_type llama_kv_cache_context::type_v() const {
     return kv->type_v();
+}
+
+llama_swa_type llama_kv_cache_context::get_swa_type() const {
+    return kv->get_swa_type();
+}
+
+const llama_hparams & llama_kv_cache_context::get_hparams() const {
+    return kv->get_hparams();
+}
+
+bool llama_kv_cache_context::is_kv_on_device() const {
+    return kv->is_kv_on_device();
+}
+
+bool llama_kv_cache::is_kv_on_device() const {
+    if (layers.empty()) {
+        return false;
+    }
+    for (const auto & layer : layers) {
+        if (!layer.k || !layer.k->buffer || ggml_backend_buffer_is_host(layer.k->buffer)) {
+            return false;
+        }
+        if (layer.v && (!layer.v->buffer || ggml_backend_buffer_is_host(layer.v->buffer))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {

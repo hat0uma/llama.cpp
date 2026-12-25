@@ -837,7 +837,12 @@ void launch_fattn(
     GGML_ASSERT(K->nb[0] == ggml_element_size(K));
     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
 
-    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
+    const bool compact_mask = mask && mask->type == GGML_TYPE_I32;
+    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16 || compact_mask);
+    if (compact_mask) {
+        GGML_ASSERT(!use_sparse && !bias_indexed);
+        GGML_ASSERT(mask->ne[0] == n_kv_cols + 2*Q->ne[1] && mask->ne[1] == 1 && mask->ne[2] == 1 && mask->ne[3] == 1);
+    }
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
@@ -975,7 +980,7 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
-    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+    const bool scan_mask = !compact_mask && !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
@@ -1132,9 +1137,9 @@ void launch_fattn(
         int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
         int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
-        mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
-        mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
+        compact_mask ? -1 : (mask ? int32_t(mask->nb[1] / sizeof(half)) : 0),
+        compact_mask ? 0 : (mask ? int64_t(mask->nb[2] / sizeof(half)) : 0),
+        compact_mask ? 0 : (mask ? int64_t(mask->nb[3] / sizeof(half)) : 0),
         fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,
                            bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
                            bias_indexed ? bias->ne[0] : 0,

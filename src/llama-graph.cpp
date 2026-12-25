@@ -69,6 +69,35 @@ static bool can_reuse_kq_mask(
     return res;
 }
 
+static bool can_use_compact_attn_mask(
+        const llama_kv_cache_context * mctx,
+        const llama_ubatch & ubatch,
+        const llama_cparams & cparams) {
+    if (!cparams.flash_attn || !cparams.causal_attn) {
+        return false;
+    }
+    if (cparams.n_seq_max != 1 || ubatch.n_seqs_unq != 1) {
+        return false;
+    }
+    if (mctx->get_swa_type() != LLAMA_SWA_TYPE_NONE) {
+        return false;
+    }
+    const auto & hparams = mctx->get_hparams();
+    if (hparams.use_alibi || hparams.f_max_alibi_bias != 0.0f || hparams.n_rel_attn_bkts != 0) {
+        return false;
+    }
+    if (hparams.n_pos_per_embd() != 1 || ubatch.is_pos_2d()) {
+        return false;
+    }
+    if (hparams.n_embd_head_k() != 128 || hparams.n_embd_head_v() != 128) {
+        return false;
+    }
+    if (!mctx->is_kv_on_device()) {
+        return false;
+    }
+    return true;
+}
+
 static bool can_reuse_attn_mask(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
@@ -84,6 +113,24 @@ static bool can_reuse_attn_mask(
     // the previous mask and the current ubatch must agree on the layout
     if (use_rows != (attn_mask.rows != nullptr)) {
         return false;
+    }
+
+    const bool use_compact = can_use_compact_attn_mask(mctx, ubatch, cparams) && (!use_rows || n_slices == 1);
+    if (use_compact != (attn_mask.raw->type == GGML_TYPE_I32)) {
+        return false;
+    }
+
+    if (use_compact) {
+        const int64_t n_kv_eff = use_rows ? n_kv_rows : mctx->get_n_kv();
+        bool res = true;
+        res &= attn_mask.n_kv == mctx->get_n_kv();
+        res &= attn_mask.raw->ne[0] == n_kv_eff + 2 * (int64_t) n_tokens;
+        res &= attn_mask.raw->ne[1] == 1 && attn_mask.raw->ne[2] == 1 && attn_mask.raw->ne[3] == 1;
+        if (use_rows) {
+            res &= attn_mask.rows->ne[0] == n_kv_rows;
+            res &= attn_mask.rows->ne[1] == n_slices;
+        }
+        return res;
     }
 
     if (!use_rows) {
@@ -115,7 +162,13 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
-        attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams);
+        if (can_use_compact_attn_mask(mctx, ubatch, cparams)) {
+            attn_mask.raw = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) attn_mask.n_kv + 2 * (int64_t) ubatch.n_tokens);
+            ggml_set_input(attn_mask.raw);
+            ggml_set_name(attn_mask.raw, "attn_inp_kq_mask_pos");
+        } else {
+            attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams);
+        }
     } else {
         const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
 
@@ -123,9 +176,15 @@ static llm_attn_mask build_attn_inp_attn_mask(
         ggml_set_input(attn_mask.rows);
         ggml_set_name(attn_mask.rows, "attn_inp_kv_rows");
 
-        attn_mask.raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv_rows, ubatch.n_tokens/n_slices, 1, n_slices);
-        ggml_set_input(attn_mask.raw);
-        ggml_set_name(attn_mask.raw, "attn_inp_kq_mask");
+        if (n_slices == 1 && can_use_compact_attn_mask(mctx, ubatch, cparams)) {
+            attn_mask.raw = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) n_kv_rows + 2 * (int64_t) ubatch.n_tokens);
+            ggml_set_input(attn_mask.raw);
+            ggml_set_name(attn_mask.raw, "attn_inp_kq_mask_pos");
+        } else {
+            attn_mask.raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv_rows, ubatch.n_tokens/n_slices, 1, n_slices);
+            ggml_set_input(attn_mask.raw);
+            ggml_set_name(attn_mask.raw, "attn_inp_kq_mask");
+        }
     }
 
     return attn_mask;

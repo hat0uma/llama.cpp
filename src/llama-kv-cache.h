@@ -175,6 +175,9 @@ public:
     uint32_t get_n_stream() const;
 
     bool get_has_shift() const;
+    llama_swa_type get_swa_type() const { return swa_type; }
+    const llama_hparams & get_hparams() const { return hparams; }
+    bool is_kv_on_device() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -457,6 +460,9 @@ public:
 
     ggml_type type_k() const;
     ggml_type type_v() const;
+    llama_swa_type get_swa_type() const;
+    const llama_hparams & get_hparams() const;
+    bool is_kv_on_device() const;
 
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
