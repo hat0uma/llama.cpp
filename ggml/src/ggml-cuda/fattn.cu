@@ -448,6 +448,31 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
 }
 #endif // GGML_USE_HIP
 
+static bool ggml_cuda_fattn_mma_f16_supports_native_quant(const ggml_tensor * dst, const int cc) {
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    if (!turing_mma_available(cc)) {
+        return false;
+    }
+    if (K->ne[0] != 128 || V->ne[0] != 128) {
+        return false;
+    }
+    if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
+        return false;
+    }
+    if constexpr (GGML_CUDA_FA_Q4_0_Q4_0) {
+        if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) {
+            return true;
+        }
+    }
+    if constexpr (GGML_CUDA_FA_Q8_0_Q8_0) {
+        if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
 #ifdef GGML_USE_MUSA
     GGML_UNUSED_VARS(cc, dst, ncols1, ncols2);
@@ -574,7 +599,8 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
-    const int ncols2_max = ggml_cuda_flash_attn_ext_mma_f16_ncols2_max(int(Q->ne[0]));
+    const int ncols2_max = (Q->ne[0] == 128 && V->ne[0] == 128 && turing_mma_available(cc))
+        ? 16 : ggml_cuda_flash_attn_ext_mma_f16_ncols2_max(int(Q->ne[0]));
 
     // On Volta and RDNA it is preferable to minimize wasted compute vs. duplicate I/O for the mask:
     int ncols2 = 1;
@@ -600,6 +626,13 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
 
     switch (ncols2) {
+        case 16:
+            if constexpr (DKQ == 128 && DV == 128) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 16, type_K, type_V>(ctx, dst);
+                break;
+            } else {
+                GGML_ABORT("fatal error");
+            }
         case 8:
             if constexpr (DKQ == 64 || DKQ == 80 || DKQ == 128 || DKQ == 256 || DKQ == 512) {
                 ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8, type_K, type_V>(ctx, dst);
@@ -777,6 +810,22 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+
+    if (ggml_cuda_fattn_mma_f16_supports_native_quant(dst, cc)) {
+        if constexpr (GGML_CUDA_FA_Q4_0_Q4_0) {
+            if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<128, 128, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
+                return;
+            }
+        }
+        if constexpr (GGML_CUDA_FA_Q8_0_Q8_0) {
+            if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<128, 128, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+                return;
+            }
+        }
+    }
 
     if constexpr (GGML_CUDA_FA_F16_F16) {
         if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
@@ -956,6 +1005,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
+
     // The effective batch size for the kernel can be increased by gqa_ratio.
     // The kernel versions without this optimization are also used for ALiBi, if there is no mask, if the mask has a head dimension,
     //     or if the KV cache is not padded,
@@ -973,6 +1023,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     const int cc = ggml_cuda_info().devices[device].cc;
+
 
     switch (K->ne[0]) {
         case  40:
@@ -1112,6 +1163,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                     return BEST_FATTN_KERNEL_VEC;
                 }
             } else if (!sparse_decode) {
+                if (ggml_cuda_fattn_mma_f16_supports_native_quant(dst, cc) && gqa_opt_applies && gqa_ratio >= 8 && K->ne[1] >= 4096) {
+                    return BEST_FATTN_KERNEL_MMA_F16;
+                }
                 if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
                     if (Q->ne[1] <= 2) {
                         return BEST_FATTN_KERNEL_VEC;
@@ -1228,10 +1282,12 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_K = !ggml_cuda_flash_attn_ext_tile_can_use_quant(ggml_cuda_info().devices[device].cc, dst);
             need_f16_V = need_f16_K;
             break;
-        case BEST_FATTN_KERNEL_MMA_F16:
-            need_f16_K = true;
-            need_f16_V = true;
-            break;
+        case BEST_FATTN_KERNEL_MMA_F16: {
+            const int cc = ggml_cuda_info().devices[device].cc;
+            const bool native_quant = ggml_cuda_fattn_mma_f16_supports_native_quant(dst, cc);
+            need_f16_K = !native_quant;
+            need_f16_V = !native_quant;
+        } break;
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;

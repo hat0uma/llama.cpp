@@ -358,9 +358,35 @@ static __device__ __forceinline__ void dequantize_V_q4_0(const void * GGML_CUDA_
     const int     iqs   =  i0          % (QK4_0/2);
     const int     shift = (i0 % QK4_0) / (QK4_0/2);
 
+    static_assert(ne == 2 || ne == 4 || ne == 8, "bad ne");
+
+    if constexpr (std::is_same_v<T, half> && ne == 8) {
+#if defined(FP16_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        int2 q2;
+        ggml_cuda_memcpy_1<8, 2>(&q2, x[ib].qs + iqs);
+        const half2 d    = __half2half2(x[ib].d);
+        const half2 bias = make_half2(-1032.0f, -1032.0f);
+        const uint32_t qa = (uint32_t(q2.x) >> (4*shift)) & 0x0F0F0F0Fu;
+        const uint32_t qb = (uint32_t(q2.y) >> (4*shift)) & 0x0F0F0F0Fu;
+        const uint32_t h0 = __byte_perm(qa, 0x00006400u, 0x5150u);
+        const uint32_t h1 = __byte_perm(qa, 0x00006400u, 0x5352u);
+        const uint32_t h2 = __byte_perm(qb, 0x00006400u, 0x5150u);
+        const uint32_t h3 = __byte_perm(qb, 0x00006400u, 0x5352u);
+        half2 * dst_h2 = (half2 *) dst;
+        dst_h2[0] = __hmul2(__hadd2(*(const half2 *) &h0, bias), d);
+        dst_h2[1] = __hmul2(__hadd2(*(const half2 *) &h1, bias), d);
+        dst_h2[2] = __hmul2(__hadd2(*(const half2 *) &h2, bias), d);
+        dst_h2[3] = __hmul2(__hadd2(*(const half2 *) &h3, bias), d);
+        return;
+#else
+        dequantize_V_q4_0<half, 4>(vx, dst, i0);
+        dequantize_V_q4_0<half, 4>(vx, (half2 *) dst + 2, i0 + 4);
+        return;
+#endif // defined(FP16_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    }
+
     int q;
-    static_assert(ne == 2 || ne == 4, "bad ne");
-    ggml_cuda_memcpy_1<ne, 2>(&q, x[ib].qs + iqs);
+    ggml_cuda_memcpy_1<ne == 8 ? 4 : ne, 2>(&q, x[ib].qs + iqs);
 #if defined(GGML_USE_HIP)
     // Keep this VMEM read close to its packed-byte dequantization. Hoisting it too far
     // increases VGPR pressure substantially in some FlashAttention vector kernels.
@@ -403,6 +429,28 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
     const int     iqs = i0 % QK8_0;
 
     static_assert(ne % 2 == 0, "bad ne");
+
+    if constexpr (std::is_same_v<T, half> && ne == 8) {
+#if defined(FP16_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        int2 q2;
+        ggml_cuda_memcpy_1<8, 2>(&q2, x[ib].qs + iqs);
+        const half2 d    = __half2half2(x[ib].d);
+        const half2 bias = make_half2(-1152.0f, -1152.0f);
+        const uint32_t qa = uint32_t(q2.x) ^ 0x80808080u;
+        const uint32_t qb = uint32_t(q2.y) ^ 0x80808080u;
+        const uint32_t h0 = __byte_perm(qa, 0x00006400u, 0x5150u);
+        const uint32_t h1 = __byte_perm(qa, 0x00006400u, 0x5352u);
+        const uint32_t h2 = __byte_perm(qb, 0x00006400u, 0x5150u);
+        const uint32_t h3 = __byte_perm(qb, 0x00006400u, 0x5352u);
+        half2 * dst_h2 = (half2 *) dst;
+        dst_h2[0] = __hmul2(__hadd2(*(const half2 *) &h0, bias), d);
+        dst_h2[1] = __hmul2(__hadd2(*(const half2 *) &h1, bias), d);
+        dst_h2[2] = __hmul2(__hadd2(*(const half2 *) &h2, bias), d);
+        dst_h2[3] = __hmul2(__hadd2(*(const half2 *) &h3, bias), d);
+        return;
+#endif // defined(FP16_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    }
+
     int8_t qs[ne];
     ggml_cuda_memcpy_1<ne, 2>(qs, x[ib].qs + iqs);
 
@@ -432,7 +480,7 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
 // Quantized K/V data is dequantized while it is loaded, the tile has the same layout as for FP16 data.
 // KV points to the first block of a row, stride_KV is the number of blocks per row and j_0 is the first value to load.
 // dequantize_KV writes ne values per call.
-template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection,
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection, bool use_swizzle,
           typename T_src, typename T_dst, int ne, dequantize_V_t dequantize_KV>
 struct flash_attn_load_tile_dequant {
     static __device__ __forceinline__ void load(
@@ -489,7 +537,14 @@ struct flash_attn_load_tile_dequant {
                             dequantize_KV(KV + i_KV*stride_KV, tmp + l*cpy_ne/cpy_nv, j_0 + k*cpy_nv + l);
                         }
                     }
-                    ggml_cuda_memcpy_1<cpy_nb>(tile_KV + i*stride_tile + k*cpy_ne, tmp);
+
+                    T_dst * dst;
+                    if constexpr (use_swizzle && std::is_same_v<T_dst, half2>) {
+                        dst = ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i*stride_tile + k*cpy_ne, i);
+                    } else {
+                        dst = tile_KV + i*stride_tile + k*cpy_ne;
+                    }
+                    ggml_cuda_memcpy_1<cpy_nb>(dst, tmp);
                 }
             }
         };
@@ -497,21 +552,21 @@ struct flash_attn_load_tile_dequant {
     }
 };
 
-template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
-struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q4_0, half2> :
-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_0, half2, 4, dequantize_V_q4_0<half, 4>> {};
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection, bool use_swizzle>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, use_swizzle, block_q4_0, half2> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, use_swizzle, block_q4_0, half2, 8, dequantize_V_q4_0<half, 8>> {};
 
-template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
-struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q8_0, half2> :
-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, half2, 8, dequantize_V_q8_0<half, 8>> {};
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection, bool use_swizzle>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, use_swizzle, block_q8_0, half2> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, use_swizzle, block_q8_0, half2, 8, dequantize_V_q8_0<half, 8>> {};
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q4_0, float> :
-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_0, float, 4, dequantize_V_q4_0<float, 4>> {};
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, false, block_q4_0, float, 4, dequantize_V_q4_0<float, 4>> {};
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q8_0, float> :
-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, float, 4, dequantize_V_q8_0<float, 4>> {};
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, false, block_q8_0, float, 4, dequantize_V_q8_0<float, 4>> {};
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
 static __device__ __forceinline__ void flash_attn_load_tile(
