@@ -99,8 +99,19 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
 
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
+    ggml_type type_k_swa = type_k;
+    ggml_type type_v_swa = type_v;
+    if (!swa_full) {
+        const char * env_swa_f16 = getenv("LLAMA_KV_SWA_F16");
+        if (env_swa_f16 != nullptr && atoi(env_swa_f16) != 0) {
+            type_k_swa = GGML_TYPE_F16;
+            type_v_swa = GGML_TYPE_F16;
+            LLAMA_LOG_INFO("%s: promoting SWA KV cache to F16 via LLAMA_KV_SWA_F16=1\n", __func__);
+        }
+    }
+
     kv_swa = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams, type_k, type_v,
+            model, no_alloc, hparams, type_k_swa, type_v_swa,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
 }
