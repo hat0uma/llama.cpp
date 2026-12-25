@@ -841,17 +841,28 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     // iqs = 12..15 -> bq8_offset = 6, want q4_offset = 96, 100, 104, 108
 
     const int * q4 = (const int *)(bq4_K->qs + 16 * bq8_offset + 4 * ((iqs/2)%4));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    v[0] = __ldcs(&q4[0]);
+    v[1] = __ldcs(&q4[4]);
+#else
     v[0] = q4[0];
     v[1] = q4[4];
+#endif
 
     // branchless so nvcc can hoist this out of the ncols_dst loop
     const uint16_t * scales = (const uint16_t *)bq4_K->scales;
     const int j  = bq8_offset/2;
     const int jm = j & 1;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    const uint32_t s0 = __ldcs(&scales[jm + 0]);
+    const uint32_t s2 = __ldcs(&scales[jm + 2]);
+    const uint32_t s4 = __ldcs(&scales[jm + 4]);
+#else
     const uint32_t s0 = scales[jm + 0];
     const uint32_t s2 = scales[jm + 2];
     const uint32_t s4 = scales[jm + 4];
+#endif
 
     const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
 
