@@ -619,8 +619,26 @@
 		}
 	}
 
+	// Paint the first chunk immediately. For append-only updates use a fixed
+	// deadline so a continuous stream cannot postpone the final render.
+	const streamPaintMs = 80;
+	let lastPaint = -Infinity;
+	let lastMarkdown = '';
+
 	$effect(() => {
-		updateRenderedBlocks(content);
+		const next = content;
+		const paint = () => {
+			lastPaint = performance.now();
+			lastMarkdown = next;
+			void updateRenderedBlocks(next);
+		};
+		const remaining = lastPaint + streamPaintMs - performance.now();
+		if (!lastMarkdown || !next.startsWith(lastMarkdown) || remaining <= 0) {
+			paint();
+			return;
+		}
+		const timer = setTimeout(paint, remaining);
+		return () => clearTimeout(timer);
 	});
 
 	$effect(() => {
